@@ -15,45 +15,113 @@ Modifications applied:
 import os
 import re
 import sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 import shutil
 from pathlib import Path
 
+def _collect_wrangler_cli_js(root: Path, candidates: list[Path]) -> None:
+    if not root.exists():
+        return
+    try:
+        for cli in root.rglob("cli.js"):
+            if "wrangler" in str(cli).lower():
+                candidates.append(cli)
+    except OSError:
+        pass
+
+
 def find_wrangler_cli_files():
     candidates = []
-    # 1. Check npx cache
     home = Path.home()
-    npm_cache = home / ".npm" / "_npx"
-    if npm_cache.exists():
-        for cli in npm_cache.rglob("cli.js"):
-            if "wrangler" in str(cli):
-                candidates.append(cli)
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    appdata = os.environ.get("APPDATA")
 
-    # 2. Check global npm/pnpm/yarn/bun modules
+    # 1. Check npx cache (Unix & Windows)
+    npx_caches = [
+        home / ".npm" / "_npx",
+        home / "AppData" / "Local" / "npm-cache" / "_npx",
+    ]
+    if local_appdata:
+        npx_caches.append(Path(local_appdata) / "npm-cache" / "_npx")
+
+    # 2. Check global npm/pnpm/yarn/bun modules (Unix & Windows)
     global_dirs = [
         Path("/usr/local/lib/node_modules/wrangler"),
         Path("/opt/homebrew/lib/node_modules/wrangler"),
         home / ".pnpm-global",
         home / ".bun",
+        home / "AppData" / "Roaming" / "npm" / "node_modules" / "wrangler",
+        home / "AppData" / "Local" / "pnpm",
+        home / "AppData" / "Local" / "Yarn" / "Data" / "global" / "node_modules" / "wrangler",
     ]
-    # Narrow .nvm search to avoid traversing the entire multi-GB tree
+    if appdata:
+        global_dirs.append(Path(appdata) / "npm" / "node_modules" / "wrangler")
+    if local_appdata:
+        global_dirs.append(Path(local_appdata) / "pnpm")
+        global_dirs.append(Path(local_appdata) / "Yarn" / "Data" / "global" / "node_modules" / "wrangler")
+
+    # Check PATH-installed wrangler (covers Windows custom prefixes, Scoop, Volta, fnm, etc.)
+    wrangler_bin = shutil.which("wrangler")
+    if wrangler_bin:
+        for base_dir in {Path(wrangler_bin).parent, Path(wrangler_bin).resolve().parent}:
+            global_dirs.extend([
+                base_dir / "node_modules" / "wrangler",
+                base_dir.parent / "lib" / "node_modules" / "wrangler",
+                base_dir.parent / "node_modules" / "wrangler",
+            ])
+            if base_dir.name.lower() == "bin" and "wrangler" in base_dir.parent.name.lower():
+                global_dirs.append(base_dir.parent)
+
+    # Narrow .nvm search (Unix) to avoid traversing the entire multi-GB tree
     nvm_base = home / ".nvm" / "versions" / "node"
     if nvm_base.exists():
-        for version_dir in nvm_base.iterdir():
-            wrangler_dir = version_dir / "lib" / "node_modules" / "wrangler"
-            if wrangler_dir.exists():
-                global_dirs.append(wrangler_dir)
+        try:
+            for version_dir in nvm_base.iterdir():
+                if version_dir.is_dir():
+                    wrangler_dir = version_dir / "lib" / "node_modules" / "wrangler"
+                    if wrangler_dir.exists():
+                        global_dirs.append(wrangler_dir)
+        except OSError:
+            pass
 
-    for g in global_dirs:
-        if g.exists():
-            for cli in g.rglob("cli.js"):
-                if "wrangler" in str(cli):
-                    candidates.append(cli)
+    # Narrow nvm-windows search (NVM_HOME)
+    nvm_home = os.environ.get("NVM_HOME")
+    if nvm_home:
+        nvm_home_path = Path(nvm_home)
+        if nvm_home_path.exists():
+            try:
+                for version_dir in nvm_home_path.iterdir():
+                    if version_dir.is_dir():
+                        wrangler_dir = version_dir / "node_modules" / "wrangler"
+                        if wrangler_dir.exists():
+                            global_dirs.append(wrangler_dir)
+            except OSError:
+                pass
+
+    seen_dirs = set()
+    for root in [*npx_caches, *global_dirs]:
+        if not root.exists():
+            continue
+        try:
+            root_resolved = root.resolve()
+        except OSError:
+            continue
+        if root_resolved in seen_dirs:
+            continue
+        seen_dirs.add(root_resolved)
+        _collect_wrangler_cli_js(root_resolved, candidates)
 
     # Filter unique resolved paths
     unique = []
     seen = set()
     for c in candidates:
-        r = c.resolve()
+        try:
+            r = c.resolve()
+        except OSError:
+            continue
         if r not in seen and r.exists():
             seen.add(r)
             unique.append(r)
@@ -131,7 +199,7 @@ def main():
     print("Searching for Wrangler cli.js installations...")
     files = find_wrangler_cli_files()
     if not files:
-        print("No Wrangler installation found in ~/.npm/_npx or standard global paths.")
+        print("No Wrangler installation found in npx cache or standard global paths.")
         print("Tip: Run `npx wrangler --version` first to populate the cache, or specify the file path directly:")
         print("  python3 patch_wrangler.py <path/to/wrangler/bin/cli.js>")
         return
